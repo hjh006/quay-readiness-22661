@@ -1,0 +1,24 @@
+set -eu
+mkdir -p evidence
+python3 -I -B -c 'import platform,sys; print(platform.system(),platform.freedesktop_os_release()["PRETTY_NAME"],platform.machine()); print(platform.python_implementation(),sys.version.split()[0])' > evidence/environment.txt
+python3 verify.py --list > evidence/cases.txt
+run_record () {
+    name="$1"
+    shift
+    result=0
+    "$@" > "$name.stdout" 2> "$name.stderr" || result=$?
+    printf '%s\n' "$result" > "$name.exit"
+    test "$result" -eq 0
+}
+run_record evidence/verify python3 verify.py --all
+mv report.json poll.tsv evidence/
+mv benchmark.json evidence/verify-benchmark.json
+run_record evidence/bench python3 bench.py
+mv benchmark.json evidence/
+tmp=$(mktemp -d)
+cp -R starter/. "$tmp/"
+cp trial/engine.py trial/test.py trial/notes.md "$tmp/"
+trial_result=0
+(cd "$tmp" && python3 -B test.py) > trial/replay.stdout 2> trial/replay.stderr || trial_result=$?
+printf '%s\n' "$trial_result" > trial/replay.exit
+test "$trial_result" -eq 0

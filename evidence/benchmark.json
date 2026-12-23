@@ -1,0 +1,207 @@
+{
+  "profile": {
+    "processes": 4,
+    "descriptors": 1536,
+    "periods": 480,
+    "sweep_tail": 96,
+    "warmups_per_engine": 2,
+    "pairs": 7,
+    "min_total_ratio": 20,
+    "min_collect_ratio": 100,
+    "min_median_speedup": 3,
+    "peak_bytes_limit": 50331648,
+    "max_process_seconds": 180,
+    "seed": 61001
+  },
+  "steps": 15648,
+  "order": [
+    {
+      "phase": "warmup_ns",
+      "round": 1,
+      "order": [
+        "starter",
+        "solution",
+        "trial"
+      ]
+    },
+    {
+      "phase": "warmup_ns",
+      "round": 2,
+      "order": [
+        "trial",
+        "solution",
+        "starter"
+      ]
+    },
+    {
+      "phase": "times_ns",
+      "round": 1,
+      "order": [
+        "starter",
+        "solution",
+        "trial"
+      ]
+    },
+    {
+      "phase": "times_ns",
+      "round": 2,
+      "order": [
+        "trial",
+        "solution",
+        "starter"
+      ]
+    },
+    {
+      "phase": "times_ns",
+      "round": 3,
+      "order": [
+        "starter",
+        "solution",
+        "trial"
+      ]
+    },
+    {
+      "phase": "times_ns",
+      "round": 4,
+      "order": [
+        "trial",
+        "solution",
+        "starter"
+      ]
+    },
+    {
+      "phase": "times_ns",
+      "round": 5,
+      "order": [
+        "starter",
+        "solution",
+        "trial"
+      ]
+    },
+    {
+      "phase": "times_ns",
+      "round": 6,
+      "order": [
+        "trial",
+        "solution",
+        "starter"
+      ]
+    },
+    {
+      "phase": "times_ns",
+      "round": 7,
+      "order": [
+        "starter",
+        "solution",
+        "trial"
+      ]
+    }
+  ],
+  "engines": {
+    "starter": {
+      "touches": {
+        "register": 0,
+        "notify": 1440,
+        "collect": 2949120,
+        "total": 2950560
+      },
+      "warmup_ns": [
+        3276374900,
+        2998324865
+      ],
+      "times_ns": [
+        3683523752,
+        2522883740,
+        2342170253,
+        3206256276,
+        2404158624,
+        3139105488,
+        3169456695
+      ],
+      "peak_bytes": 2354264,
+      "median_ns": 3139105488,
+      "speedup": 1.0,
+      "ratios": {
+        "total": 1.0,
+        "collect": 1.0
+      },
+      "points": {
+        "total": 0,
+        "collect": 0,
+        "time": 0,
+        "space": 4
+      },
+      "score": 4
+    },
+    "solution": {
+      "touches": {
+        "register": 6144,
+        "notify": 2400,
+        "collect": 1440,
+        "total": 9984
+      },
+      "warmup_ns": [
+        114118509,
+        165499770
+      ],
+      "times_ns": [
+        108763277,
+        74424029,
+        62612822,
+        65320773,
+        72586060,
+        61068956,
+        235749109
+      ],
+      "peak_bytes": 5245616,
+      "median_ns": 72586060,
+      "speedup": 43.24667144076976,
+      "ratios": {
+        "total": 295.52884615384613,
+        "collect": 2048.0
+      },
+      "points": {
+        "total": 6,
+        "collect": 4,
+        "time": 6,
+        "space": 4
+      },
+      "score": 20
+    },
+    "trial": {
+      "touches": {
+        "register": 6144,
+        "notify": 2400,
+        "collect": 1440,
+        "total": 9984
+      },
+      "warmup_ns": [
+        106006194,
+        73627540
+      ],
+      "times_ns": [
+        79356493,
+        76392530,
+        74602459,
+        44345018,
+        55644551,
+        61878461,
+        177417551
+      ],
+      "peak_bytes": 5344424,
+      "median_ns": 74602459,
+      "speedup": 42.07777505028353,
+      "ratios": {
+        "total": 295.52884615384613,
+        "collect": 2048.0
+      },
+      "points": {
+        "total": 6,
+        "collect": 4,
+        "time": 6,
+        "space": 4
+      },
+      "score": 20
+    }
+  }
+}

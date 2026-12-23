@@ -1,0 +1,7 @@
+Linux / Python 3.12.16 | frozen 27 | cases 48
+starter: 48/48 first=- blockers=- total=n/a
+solution: 48/48 first=- blockers=- total=100.0
+mutant: 15/48 first=alias_fanout blockers=B1,B2 total=n/a
+trial: 48/48 first=- blockers=- total=100.0
+checks: {"baseline": true, "frozen": true, "mutant_detected": true, "reference": true}
+report.json poll.tsv | exit 0
