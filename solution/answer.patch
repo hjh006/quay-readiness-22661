@@ -1,0 +1,549 @@
+--- a/engine.py
++++ b/engine.py
+@@ -1,50 +1,245 @@
+-"""功能正确的全扫描起点。仅用注入的设备服务获取缓冲状态。"""
++"""单线程教学内核。所有可读量都从注入的 devices 获取。"""
++
++
++class _Node:
++    """同一种 AVL 节点用于两个索引。节点不属于注册项本身。"""
++
++    __slots__ = ("key", "watch", "left", "right", "height")
++
++    def __init__(self, key, watch):
++        self.key = key
++        self.watch = watch
++        self.left = self.right = None
++        self.height = 1
++
++
++def _height(n):
++    return n.height if n is not None else 0
++
++
++def _update(n):
++    n.height = 1 + max(_height(n.left), _height(n.right))
++    return n
++
++
++def _left(n):
++    top = n.right
++    n.right = top.left
++    top.left = _update(n)
++    return _update(top)
++
++
++def _right(n):
++    top = n.left
++    n.left = top.right
++    top.right = _update(n)
++    return _update(top)
++
++
++def _balance(n):
++    gap = _height(n.left) - _height(n.right)
++    if gap > 1:
++        if _height(n.left.left) < _height(n.left.right):
++            n.left = _left(n.left)
++        return _right(n)
++    if gap < -1:
++        if _height(n.right.right) < _height(n.right.left):
++            n.right = _right(n.right)
++        return _left(n)
++    return _update(n)
++
++
++def _insert(n, key, watch):
++    if n is None:
++        return _Node(key, watch)
++    if key < n.key:
++        n.left = _insert(n.left, key, watch)
++    elif key > n.key:
++        n.right = _insert(n.right, key, watch)
++    else:
++        raise AssertionError("duplicate index key")
++    return _balance(n)
++
++
++def _erase(n, key):
++    if n is None:
++        raise AssertionError("missing index key")
++    if key < n.key:
++        n.left = _erase(n.left, key)
++    elif key > n.key:
++        n.right = _erase(n.right, key)
++    elif n.left is None:
++        return n.right
++    elif n.right is None:
++        return n.left
++    else:
++        successor = n.right
++        while successor.left is not None:
++            successor = successor.left
++        n.key, n.watch = successor.key, successor.watch
++        n.right = _erase(n.right, successor.key)
++    return _balance(n)
++
++
++def _discard(index, group, key):
++    root = _erase(index[group], key)
++    if root is None:
++        del index[group]
++    else:
++        index[group] = root
++
++
++def _crossed(root, lower, upper):
++    """按 (low, ticket) 中序枚举 lower < low <= upper，跳过不相交子树。"""
++    stack = []
++    n = root
++    while n is not None or stack:
++        while n is not None:
++            if n.key[0] <= lower:
++                n = n.right
++            else:
++                stack.append(n)
++                n = n.left
++        if not stack:
++            return
++        n = stack.pop()
++        if n.key[0] > upper:
++            return
++        yield n.watch
++        n = n.right
++
++
++class _Slot:
++    __slots__ = ("device", "generation", "watches")
++
++    def __init__(self, device, generation):
++        self.device = device
++        self.generation = generation
++        self.watches = {}  # 队列编号 -> 注册
++
++
++class _Watch:
++    __slots__ = ("queue", "fd", "generation", "ticket", "low", "tag", "ready")
++
++    def __init__(self, queue, fd, generation, ticket, low, tag):
++        self.queue = queue
++        self.fd = fd
++        self.generation = generation
++        self.ticket = ticket
++        self.low = low
++        self.tag = tag
++        self.ready = False
+ 
+ 
+ class Kernel:
+     def __init__(self, devices):
+-        self.devices = devices
+-        self.epochs = {}
+-        self.opened = {}
+-        self.queues = {}
++        self._devices = devices
++        self._generations = {}  # 关闭后仍需保留槽位代次
++        self._slots = {}        # (pid, fd) -> 当前槽位
++        self._by_device = {}    # device -> 按 (low, ticket) 排列的注册树
++        self._ready = {}        # (pid, q) -> 按 ticket 排列的就绪树
++        self._ticket = 0
++
++    def _set_ready(self, watch, amount):
++        now = amount >= watch.low
++        if now == watch.ready:
++            return
++        queue = watch.queue
++        if now:
++            self._ready[queue] = _insert(self._ready.get(queue), watch.ticket, watch)
++        else:
++            _discard(self._ready, queue, watch.ticket)
++        watch.ready = now
++
++    def _notify(self, device, before, after):
++        lower, upper = min(before, after), max(before, after)
++        # 遍历期间只改就绪树，不改设备索引。
++        for watch in _crossed(self._by_device.get(device), lower, upper):
++            self._set_ready(watch, after)
++
++    def _watch(self, pid, q, fd, low, tag):
++        slot = self._slots[pid, fd]
++        device = slot.device
++        root = self._by_device.get(device)
++        watch = slot.watches.get(q)
++        if watch is None:
++            self._ticket += 1
++            watch = _Watch((pid, q), fd, slot.generation, self._ticket, low, tag)
++            slot.watches[q] = watch
++        else:
++            watch.tag = tag
++            if watch.low == low:
++                return
++            root = _erase(root, (watch.low, watch.ticket))
++            watch.low = low
++        self._by_device[device] = _insert(root, (low, watch.ticket), watch)
++        self._set_ready(watch, self._devices.peek(device))
++
++    def _detach(self, slot, watch):
++        _discard(self._by_device, slot.device, (watch.low, watch.ticket))
++        if watch.ready:
++            _discard(self._ready, watch.queue, watch.ticket)
++
++    def _wait(self, pid, q, limit):
++        node = self._ready.get((pid, q))
++        if node is None or limit == 0:
++            return []
++        stack = []
++        out = []
++        while len(out) < limit and (node is not None or stack):
++            while node is not None:
++                stack.append(node)
++                node = node.left
++            node = stack.pop()
++            watch = node.watch
++            slot = self._slots[pid, watch.fd]
++            if slot.generation != watch.generation or slot.watches[q] is not watch:
++                raise AssertionError("stale registration")
++            amount = self._devices.peek(slot.device)
++            out.append([watch.fd, watch.generation, watch.tag, amount])
++            node = node.right
++        return out
+ 
+     def apply(self, op):
+-        kind, *args = op
++        kind = op[0]
++        if kind == "wait":
++            return self._wait(op[1], op[2], op[3])
+         if kind == "write":
+-            return self.devices.push(*args)
+-        pid = args[0]
+-        slot = pid, args[1]
++            _, device, count = op
++            after = self._devices.push(device, count)
++            if count and device in self._by_device:
++                self._notify(device, after - count, after)
++            return after
++        if kind == "read":
++            _, pid, fd, count = op
++            device = self._slots[pid, fd].device
++            taken = self._devices.drain(device, count)
++            if taken and device in self._by_device:
++                after = self._devices.peek(device)
++                self._notify(device, after + taken, after)
++            return taken
+         if kind == "open":
+-            gen = self.epochs.get(slot, 0) + 1
+-            self.epochs[slot] = gen
+-            self.opened[slot] = args[2], gen
+-            return gen
+-        if kind == "read":
+-            dev, _ = self.opened[slot]
+-            return self.devices.drain(dev, args[2])
++            _, pid, fd, device = op
++            key = pid, fd
++            generation = self._generations.get(key, 0) + 1
++            self._generations[key] = generation
++            self._slots[key] = _Slot(device, generation)
++            return generation
++        if kind == "watch":
++            _, pid, q, fd, low, tag = op
++            self._watch(pid, q, fd, low, tag)
++            return None
++        if kind == "unwatch":
++            _, pid, q, fd = op
++            slot = self._slots.get((pid, fd))
++            if slot is None or q not in slot.watches:
++                return False
++            self._detach(slot, slot.watches.pop(q))
++            return True
+         if kind == "close":
+-            del self.opened[slot]
+-            for (owner, _), watches in self.queues.items():
+-                if owner == pid:
+-                    watches.pop(slot[1], None)
++            _, pid, fd = op
++            slot = self._slots.pop((pid, fd))
++            for watch in slot.watches.values():
++                self._detach(slot, watch)
+             return None
+-
+-        if kind == "watch":
+-            _, _, fd, low, tag = args
+-            self.queues.setdefault(slot, {})[fd] = low, tag
+-            return None
+-        watches = self.queues.get(slot, {})
+-        if kind == "unwatch":
+-            return watches.pop(args[2], None) is not None
+-        if kind == "wait":
+-            limit = args[2]
+-            ready = []
+-            for fd, (low, tag) in watches.items():
+-                if len(ready) == limit:
+-                    break
+-                dev, gen = self.opened[pid, fd]
+-                amount = self.devices.peek(dev)
+-                if amount >= low:
+-                    ready.append([fd, gen, tag, amount])
+-            return ready
+-        raise ValueError(kind)
++        raise ValueError("unknown operation")
+--- /dev/null
++++ b/test.py
+@@ -0,0 +1,217 @@
++"""独立自测。运行 python3 -B test.py。"""
++
++from collections import Counter
++from copy import deepcopy
++from random import Random
++import unittest
++
++from engine import Kernel
++
++
++class Devices:
++    def __init__(self):
++        self.levels = Counter()
++        self.calls = []
++
++    def peek(self, device):
++        self.calls.append(("peek", device))
++        return self.levels[device]
++
++    def push(self, device, n):
++        self.calls.append(("push", device, n))
++        self.levels[device] += n
++        return self.levels[device]
++
++    def drain(self, device, n):
++        self.calls.append(("drain", device, n))
++        taken = min(n, self.levels[device])
++        self.levels[device] -= taken
++        return taken
++
++
++class ReadinessTests(unittest.TestCase):
++    def setUp(self):
++        self.dev = Devices()
++        self.kernel = Kernel(self.dev)
++
++    def op(self, *args):
++        return self.kernel.apply(list(args))
++
++    def test_level_and_output_lifetime(self):
++        self.assertEqual(self.op("write", 9, 2), 2)
++        self.assertEqual(self.op("open", 3, 4, 9), 1)
++        self.assertIsNone(self.op("watch", 3, 8, 4, 1, 6))
++        original = self.op("wait", 3, 8, 5)
++        self.assertEqual(original, [[4, 1, 6, 2]])
++        self.assertEqual(self.op("wait", 3, 8, 5), original)
++        self.assertEqual(self.op("read", 3, 4, 1), 1)
++        self.assertEqual(self.op("wait", 3, 8, 5), [[4, 1, 6, 1]])
++        self.assertEqual(self.op("read", 3, 4, 99), 1)
++        self.assertEqual(self.op("wait", 3, 8, 5), [])
++        self.assertEqual(original, [[4, 1, 6, 2]])
++
++    def test_rewatch_retains_order_but_rejoin_does_not(self):
++        for fd in (7, 2):
++            self.op("open", 0, fd, fd)
++            self.op("watch", 0, 5, fd, 1, fd)
++        self.op("write", 2, 8)
++        self.op("write", 7, 1)
++        self.op("watch", 0, 5, 7, 2, 19)
++        self.assertEqual(self.op("wait", 0, 5, 1), [[2, 1, 2, 8]])
++        self.op("watch", 0, 5, 7, 1, 20)
++        self.op("watch", 0, 5, 7, 1, 21)
++        self.assertEqual(self.op("wait", 0, 5, 1), [[7, 1, 21, 1]])
++        self.assertIs(self.op("unwatch", 0, 5, 7), True)
++        self.assertIs(self.op("unwatch", 0, 5, 7), False)
++        self.op("watch", 0, 5, 7, 1, 22)
++        self.assertEqual(self.op("wait", 0, 5, 2), [[2, 1, 2, 8], [7, 1, 22, 1]])
++
++    def test_read_from_unwatched_alias(self):
++        for p in (2, 3, 4):
++            self.op("open", p, 0, 6)
++        for p, q, low in [(2, 0, 2), (2, 7, 4), (3, 0, 4)]:
++            self.op("watch", p, q, 0, low, q)
++        self.op("write", 6, 4)
++        self.assertEqual(self.op("wait", 3, 0, 1), [[0, 1, 0, 4]])
++        self.assertEqual(self.op("wait", 2, 7, 1), [[0, 1, 7, 4]])
++        self.op("read", 4, 0, 2)
++        self.assertEqual(self.op("wait", 2, 0, 1), [[0, 1, 0, 2]])
++        self.assertEqual(self.op("wait", 2, 7, 1), [])
++        self.assertEqual(self.op("wait", 3, 0, 1), [])
++        self.op("write", 6, 2)
++        self.assertEqual(self.op("wait", 2, 7, 1), [[0, 1, 7, 4]])
++
++    def test_reuse_in_two_queues(self):
++        self.assertIs(self.op("unwatch", 0, 0, 3), False)
++        for fd in (3, 4):
++            self.op("open", 0, fd, 9)
++            for q in (0, 1):
++                self.op("watch", 0, q, fd, 1, 5)
++        self.op("write", 9, 7)
++        self.assertIsNone(self.op("close", 0, 3))
++        self.assertEqual(self.op("open", 0, 3, 1), 2)
++        self.op("write", 1, 5)
++        self.op("write", 9, 6)
++        for q in (0, 1):
++            self.assertEqual(self.op("wait", 0, q, 9), [[4, 1, 5, 13]])
++        self.op("watch", 0, 1, 3, 1, 2)
++        self.op("close", 0, 3)
++        self.assertEqual(self.op("open", 0, 3, 1), 3)
++        self.assertEqual(self.op("wait", 0, 1, 9), [[4, 1, 5, 13]])
++        self.op("watch", 0, 0, 3, 1, 2)
++        self.assertEqual(self.op("wait", 0, 0, 9)[-1], [3, 3, 2, 5])
++
++    def test_large_numbers_zero_and_independent_peeks(self):
++        n = 10 ** 70
++        self.assertEqual(self.op("wait", n, n, n), [])
++        for fd in (n, 0):
++            self.op("open", n, fd, n)
++            self.op("watch", n, n, fd, n, n)
++        self.op("write", n, n)
++        self.dev.calls.clear()
++        self.op("write", n, 0)
++        self.op("read", n, n, 0)
++        self.assertEqual(self.op("wait", n, n, 0), [])
++        self.assertEqual(self.op("wait", n, n, n), [[n, 1, n, n], [0, 1, n, n]])
++        self.assertEqual(self.dev.calls, [
++            ("push", n, 0), ("drain", n, 0), ("peek", n), ("peek", n)
++        ])
++
++    def test_sparse_and_idle_wait_cost(self):
++        for fd in range(1536):
++            self.op("open", 0, fd, fd)
++            self.op("watch", 0, 0, fd, 1, 0)
++        self.dev.calls.clear()
++        for _ in range(25):
++            self.assertEqual(self.op("wait", 0, 0, 4), [])
++        self.assertEqual(self.dev.calls, [])
++        self.op("write", 1535, 3)
++        self.op("write", 1500, 4)
++        self.dev.calls.clear()
++        for _ in range(25):
++            self.assertEqual(self.op("wait", 0, 0, 1), [[1500, 1, 0, 4]])
++        self.assertEqual(self.dev.calls, [("peek", 1500)] * 25)
++
++    def test_equal_thresholds_and_capped_dense_wait(self):
++        for fd in range(512):
++            self.op("open", 7, fd, 0)
++            self.op("watch", 7, 1, fd, 2, fd)
++        self.op("write", 0, 2)
++        self.dev.calls.clear()
++        self.assertEqual(self.op("wait", 7, 1, 2), [[0, 1, 0, 2], [1, 1, 1, 2]])
++        self.assertEqual(self.dev.calls, [("peek", 0), ("peek", 0)])
++        self.op("read", 7, 511, 1)
++        self.assertEqual(self.op("wait", 7, 1, 512), [])
++        self.op("write", 0, 1)
++        self.assertEqual(len(self.op("wait", 7, 1, 512)), 512)
++
++    def test_input_and_return_are_not_shared(self):
++        ops = [["open", 0, 1, 2], ["watch", 0, 3, 1, 1, 4], ["write", 2, 5]]
++        original = deepcopy(ops)
++        for op in ops:
++            self.kernel.apply(op)
++        self.assertEqual(ops, original)
++        ops[1][-1] = 100
++        first = self.op("wait", 0, 3, 1)
++        first[0][2] = 900
++        self.assertEqual(self.op("wait", 0, 3, 1), [[1, 1, 4, 5]])
++
++    def check_tree(self, root, pairs):
++        if root is None:
++            return 0
++        left = self.check_tree(root.left, pairs)
++        pairs.append((root.key, root.watch))
++        right = self.check_tree(root.right, pairs)
++        self.assertLessEqual(abs(left - right), 1)
++        self.assertEqual(root.height, 1 + max(left, right))
++        return root.height
++
++    def check_indexes(self):
++        reverse, ready = {}, {}
++        for (pid, fd), slot in self.kernel._slots.items():
++            for q, item in slot.watches.items():
++                self.assertEqual((item.fd, item.generation), (fd, slot.generation))
++                self.assertEqual(item.queue, (pid, q))
++                self.assertEqual(item.ready, self.dev.levels[slot.device] >= item.low)
++                reverse.setdefault(slot.device, []).append(((item.low, item.ticket), item))
++                if item.ready:
++                    ready.setdefault((pid, q), []).append((item.ticket, item))
++        for index, expected in [(self.kernel._by_device, reverse), (self.kernel._ready, ready)]:
++            self.assertEqual(index.keys(), expected.keys())
++            for group, root in index.items():
++                pairs = []
++                self.check_tree(root, pairs)
++                self.assertEqual(pairs, sorted(expected[group], key=lambda pair: pair[0]))
++                self.assertEqual(len(pairs), len({key for key, _ in pairs}))
++
++    def test_churn_keeps_both_indexes_exact(self):
++        rng = Random(41629)
++        for fd in range(96):
++            self.op("open", 1, fd, fd % 3)
++            self.op("watch", 1, 0, fd, 1, fd)
++        for i in range(3000):
++            fd, q = rng.randrange(96), rng.randrange(3)
++            kind = rng.randrange(7)
++            if kind == 0:
++                self.op("close", 1, fd)
++                self.op("open", 1, fd, rng.randrange(3))
++            elif kind == 1:
++                self.op("unwatch", 1, q, fd)
++            elif kind == 2:
++                self.op("read", 1, fd, rng.randrange(18))
++            elif kind == 3:
++                self.op("write", rng.randrange(3), rng.randrange(16))
++            else:
++                self.op("watch", 1, q, fd, rng.randrange(1, 12), i)
++            if i % 17 == 0:
++                self.check_indexes()
++        self.check_indexes()
++        for fd in range(96):
++            self.op("close", 1, fd)
++        self.check_indexes()
++        self.assertEqual(self.kernel._ready, {})
++        self.assertEqual(self.kernel._by_device, {})
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- /dev/null
++++ b/notes.md
+@@ -0,0 +1,38 @@
++# 参考实现说明
++
++## 为什么按两种次序索引
++
++设备变化时，问题是哪些低水位刚被跨越。等待时，问题是哪些就绪注册最早加入。两个次序可以完全相反。每条注册只有一个 _Watch 对象，设备树和就绪树各用独立节点指向它。每棵树都按 AVL 规则保持平衡，节点保存高度，插删后沿路径回溯修复。字典只保存非空树的根。
++
++- (pid, fd) 对应唯一打开的槽，槽中按 q 保存当前注册。槽代次跨关闭保留。每次新增注册分配严格递增的 ticket，因此设备树的 (low, ticket) 和队列树的 ticket 都唯一。重复设置不换票，撤销重加要换票。
++- 对设备 d，反向树恰好覆盖指向 d 的所有活跃注册，包括其他进程的别名。每个 (pid, q) 的就绪树恰好包含其中符合本队列且缓冲量达到各自 low 的注册。ready 是成员标记。缓冲量只保存在注入的设备服务中。
++- 操作串行。一个操作完全结束，下一步才可见。输入列表从不写入，每次等待创建全新的结果和各行。设备的外来并发变化不在这套契约内。
++
++## 如何保持不变量
++
++1. 打开仅改变槽和代次。首次注册从 peek 读取当前量，立即建立成员关系。更改阈值先移除原设备键，再按原票号插入新键并重算就绪。仅更改标签时，两个索引仍指向同一个对象，不必搬动。
++2. 设备量从 a 变成 b 时，仅 min(a,b) < low ≤ max(a,b) 的注册会改变成员资格。写入的旧量由 push 的结果减去写入量得到。读取时由 drain 的实际移除量加当前量得到旧量。操作量为零仍执行设备写入或消费接口。_crossed 找到第一个严格大于下界的水位，中序走到超过上界为止，同水位的所有别名都会处理。通知过程只修改队列树，不会改变正在遍历的设备树。
++3. 等待从最早的就绪票号开始，按中序取至多 k 项。对每项核实代次与注册身份，并独立 peek 一次获取最新量。遍历不删除就绪项，也不把它移到末尾。若第一项持续可读且 k 为 1，它可以反复占用额度，符合本题语义。
++4. 撤销和关闭会从两个索引中直接删除对应成员，最后一项移除时同时删除树根映射。重开不会恢复旧注册，也不会清空设备。空槽撤销返回 False。没有延迟失效队列，不需等未来某次 wait 才释放旧条目。
++
++## 代价与限制
++
++记 D 为一个设备的注册数，R 为涉及的队列中最大就绪数，C 为实际跨越阈值的注册数，H 为一个槽登记的队列数，M 为本次返回项数。令 L(x) = log₂(x+2)。以下以普通整数比较、设备调用和字典均摊操作为常数计。很长整数的比较、相加、哈希以及病态散列碰撞另有成本。
++
++| 操作 | 代价 | 设备访问 |
++|---|---|---|
++| 打开 | 均摊 O(1) | 无 |
++| 新增或更改水位 | O(L(D) + L(R)) | 一次 peek |
++| 只改标签 | 均摊 O(1) | 无 |
++| 写入或读取 | O(L(D) + C × L(R)) | 一次 push 或 drain，有消费且有监视时额外一次 peek |
++| 撤销 | O(L(D) + L(R)) | 无 |
++| 关闭 | O(1 + H × (L(D) + L(R))) | 无 |
++| 等待 | 空树或 k 为零时 O(1)，其余 O(L(R) + M) | 恰好 M 次 peek |
++
++中序遍历只走起始路径、输出节点以及边界路径。限制数量时不排序所有就绪项。两棵树都由平衡插删维护，单步辅助空间为树高量级，等待另有 M 行输出。若同一设备上所有注册同时跨线，C 可等于 D，此时更新昂贵。持续高扇出且很少等待的负载未必优于全扫描。
++
++活跃状态含打开槽、每个注册一个设备节点、每个就绪项一个队列节点，以及每个曾打开槽的代次。最后一项随不同槽的历史数量增长，重开时不能遗忘。票号和代次为任意精度整数，位数随累计操作增长。删除会解开对象引用，字典与内存分配器可能保留峰值容量，不承诺进程常驻内存立刻下降。
++
++## 验证
++
++在独立的起始工程副本上应用补丁，按题面运行基础测试和样例，再执行 python3 -B test.py。测试覆盖同水位并列、按注册次序截断、跨进程消费、重设阈值、跨队列关闭、同设备重开、零量操作及巨大整数。固定种子混合操作后按槽重新枚举成员，核对两棵树的严格顺序、节点集合、高度和平衡因子，全部关闭后检查索引清空。全量判定与性能实测在完整包根目录分别执行 python3 verify.py --all 与 python3 bench.py。
